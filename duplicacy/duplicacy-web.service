@@ -1,0 +1,16 @@
+# Duplicacy Web Edition, runs as stan; UI at http://127.0.0.1:3875
+#   systemctl --user status duplicacy-web
+#   journalctl --user -u duplicacy-web     (service log; job logs in ~/.duplicacy-web/logs)
+# Needs linger (sudo loginctl enable-linger stan) so schedules run when not logged in.
+[Unit]
+Description=Duplicacy Web Edition
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+ExecStart=%h/.local/bin/duplicacy_web -background
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=default.target
