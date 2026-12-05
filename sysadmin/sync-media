@@ -1,0 +1,143 @@
+#!/usr/bin/env bash
+# sync-media: keep the media folders on the USB backup drive in sync with /mnt/work.
+#
+# Usage:
+#   sync-media [options] [FOLDER...]
+#
+#   sync-media                      sync all folders (Photos-historical Photos-travel Music)
+#   sync-media Photos-travel        sync just one
+#
+# Each FOLDER is synced one way:  /mnt/work/photos_music/FOLDER/  ->  /mnt/backup/photos_music/FOLDER/
+#
+# It always does a dry run first, shows what would be added, updated and deleted, and asks
+# before changing anything. Files that the sync deletes or overwrites on the USB drive are
+# NOT destroyed: they are moved to
+#     /mnt/backup/photos_music/.sync-deleted/<date-time>/FOLDER/...
+# so a mistaken deletion on work can be undone. Empty those folders yourself once you're sure.
+#
+# Options:
+#   -n, --dry-run  Show what would change, then stop.
+#   -y, --yes      Don't ask for confirmation (still refuses large deletions, see below).
+#   -h, --help     Show this help.
+#
+# Safety checks: refuses to run if either drive isn't mounted or a source folder is missing or
+# empty (an empty source would otherwise delete everything on the USB side). If more than
+# SYNC_MEDIA_DELETE_LIMIT files would be deleted, you must type DELETE to continue, and --yes
+# alone is not enough.
+#
+# Settings (environment variables):
+#   SYNC_MEDIA_FOLDERS       default folder list   (default: "Photos-historical Photos-travel Music")
+#   SYNC_MEDIA_SRC           source parent folder  (default: /mnt/work/photos_music)
+#   SYNC_MEDIA_DEST          USB parent folder     (default: /mnt/backup/photos_music)
+#   SYNC_MEDIA_DELETE_LIMIT  deletions before DELETE must be typed (default: 50)
+#   SYNC_MEDIA_LOG_DIR       where logs are kept   (default: ~/.local/state/sync-media)
+
+set -u
+set -o pipefail
+
+FOLDERS_DEFAULT=${SYNC_MEDIA_FOLDERS:-"Photos-historical Photos-travel Music"}
+SRC_ROOT=${SYNC_MEDIA_SRC:-/mnt/work/photos_music}
+DEST_ROOT=${SYNC_MEDIA_DEST:-/mnt/backup/photos_music}
+DELETE_LIMIT=${SYNC_MEDIA_DELETE_LIMIT:-50}
+LOG_DIR=${SYNC_MEDIA_LOG_DIR:-$HOME/.local/state/sync-media}
+
+if [[ -t 1 ]]; then R=$'\e[31m'; G=$'\e[32m'; Y=$'\e[33m'; B=$'\e[1m'; D=$'\e[2m'; N=$'\e[0m'
+else R=; G=; Y=; B=; D=; N=; fi
+die() { echo "${R}Error:${N} $*" >&2; exit 1; }
+
+# ── Arguments ────────────────────────────────────────────────────────────────
+DRY=0; YES=0; FOLDERS=()
+while (($#)); do
+  case $1 in
+    -n|--dry-run) DRY=1 ;;
+    -y|--yes) YES=1 ;;
+    -h|--help) sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --) shift; FOLDERS+=("$@"); break ;;
+    -*) die "unknown option $1 (try --help)" ;;
+    *) FOLDERS+=("${1%/}") ;;
+  esac
+  shift
+done
+((${#FOLDERS[@]})) || read -r -a FOLDERS <<<"$FOLDERS_DEFAULT"
+
+command -v rsync >/dev/null || die "rsync is not installed"
+
+# ── Safety checks ────────────────────────────────────────────────────────────
+# Touching the folder first triggers the /mnt/backup automount.
+ls "$DEST_ROOT" >/dev/null 2>&1 || die "cannot read $DEST_ROOT (is the USB drive plugged in?)"
+for dir in "$SRC_ROOT" "$DEST_ROOT"; do
+  mp=$(df --output=target "$dir" 2>/dev/null | tail -1)
+  [[ -n $mp ]] || die "cannot read $dir"
+  [[ $mp == / || $mp == /home ]] && die "$dir is on the system disk, not its own drive: is it mounted?"
+done
+
+for f in "${FOLDERS[@]}"; do
+  [[ $f == */* || $f == . || $f == .. ]] && die "folder names only, not paths: $f"
+  src="$SRC_ROOT/$f"
+  [[ -d $src ]] || die "source folder missing: $src"
+  [[ -n $(find "$src" -mindepth 1 -print -quit) ]] || die "source folder is empty: $src (refusing: this would wipe the USB copy)"
+done
+
+STAMP=$(date +%F_%H%M%S)
+BACKUP_ROOT="$DEST_ROOT/.sync-deleted/$STAMP"
+mkdir -p "$LOG_DIR" || die "cannot create $LOG_DIR"
+LOG="$LOG_DIR/sync-media-$STAMP.log"
+
+rsync_cmd() {  # rsync_cmd FOLDER [extra rsync options...]
+  local f=$1; shift
+  rsync -rt --delete \
+    --backup --backup-dir="$BACKUP_ROOT/$f" \
+    "$@" "$SRC_ROOT/$f/" "$DEST_ROOT/$f/"
+}
+
+# ── Dry run ──────────────────────────────────────────────────────────────────
+echo "${B}Dry run${N} ${D}($SRC_ROOT -> $DEST_ROOT)${N}"
+TOTAL_DEL=0; TOTAL_CHANGES=0
+declare -A PLAN
+for f in "${FOLDERS[@]}"; do
+  out=$(rsync_cmd "$f" -n --itemize-changes 2>&1) || { echo "$out" >&2; die "dry run failed for $f"; }
+  PLAN[$f]=$out
+  new=$(grep -c '^>f+++++++++' <<<"$out")
+  upd=$(grep '^>f' <<<"$out" | grep -vc '^>f+++++++++')
+  del=$(grep -c '^\*deleting' <<<"$out")
+  TOTAL_DEL=$((TOTAL_DEL + del)); TOTAL_CHANGES=$((TOTAL_CHANGES + new + upd + del))
+  printf '  %-22s %s%6d new%s  %s%6d updated%s  %s%6d deleted%s\n' "$f" \
+    "$G" "$new" "$N" "$Y" "$upd" "$N" "$R" "$del" "$N"
+  if ((del)); then
+    grep '^\*deleting' <<<"$out" | head -10 | sed "s|^\*deleting *|      ${R}-${N} $f/|"
+    ((del > 10)) && echo "      ${D}... and $((del - 10)) more${N}"
+  fi
+done
+{ echo "sync-media dry run $STAMP"; for f in "${FOLDERS[@]}"; do echo "== $f"; echo "${PLAN[$f]}"; done; } >"$LOG"
+echo "${D}Full list: $LOG${N}"
+
+if ((TOTAL_CHANGES == 0)); then echo "${G}Already in sync. Nothing to do.${N}"; exit 0; fi
+((DRY)) && exit 0
+
+# ── Confirm ──────────────────────────────────────────────────────────────────
+if ((TOTAL_DEL > DELETE_LIMIT)); then
+  echo "${R}${B}$TOTAL_DEL files would be deleted from the USB copy${N} (limit $DELETE_LIMIT)."
+  echo "They will be kept in $BACKUP_ROOT, but check the list above."
+  [[ -t 0 ]] || die "too many deletions; run interactively to confirm"
+  read -r -p "Type DELETE to continue: " ans
+  [[ $ans == DELETE ]] || { echo "Cancelled."; exit 1; }
+elif ((!YES)); then
+  read -r -p "Apply these changes? [y/N] " ans
+  [[ $ans == [yY]* ]] || { echo "Cancelled."; exit 1; }
+fi
+
+# ── Sync ─────────────────────────────────────────────────────────────────────
+FAIL=0
+for f in "${FOLDERS[@]}"; do
+  echo "${B}Syncing $f${N}"
+  echo "== $f (real run)" >>"$LOG"
+  if rsync_cmd "$f" --info=progress2 --log-file="$LOG" --log-file-format='%i %n%L'; then
+    echo "  ${G}done${N}"
+  else
+    echo "  ${R}FAILED${N} (see $LOG)"; FAIL=1
+  fi
+done
+
+[[ -d $BACKUP_ROOT ]] && echo "Replaced or deleted files were kept in: $BACKUP_ROOT"
+echo "Log: $LOG"
+exit $FAIL

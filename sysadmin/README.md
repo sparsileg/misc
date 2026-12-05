@@ -44,6 +44,23 @@ Options: `--usb`, `-n`/`--dry-run`, `-y`/`--yes` (no confirmation), `-h`/`--help
 
 **Note on the USB check:** right after copying, Linux may serve the files from memory, so the USB verify proves the data was written correctly but not necessarily that it reads back from the disk. For a full re-read later (after unplugging and replugging), run `rclone check <project folder> /mnt/backup/Astrophotography-Archive/<name>`.
 
+## sync-media
+
+Keeps the media folders on the USB backup drive in sync with `/mnt/work`, one way:
+`/mnt/work/photos_music/<FOLDER>/` → `/mnt/backup/photos_music/<FOLDER>/`. The default folders are `Photos-historical`, `Photos-travel` and `Music`.
+
+```
+sync-media                  # all folders: dry run, summary, then asks before changing anything
+sync-media Photos-travel    # just one folder
+sync-media -n               # dry run only
+```
+
+- Files that the sync deletes or overwrites on the USB drive are moved to `/mnt/backup/photos_music/.sync-deleted/<date-time>/` instead of being destroyed. Empty those folders yourself once you're sure you don't need them.
+- It refuses to run if a drive isn't mounted, or if a source folder is missing or empty.
+- If more than 50 files would be deleted, you must type `DELETE` to continue, even with `--yes`.
+- Logs go to `~/.local/state/sync-media/`.
+- Linked onto the PATH with `ln -s ~/github/misc/sysadmin/sync-media ~/.local/bin/`.
+
 ## drive-health.sh
 
 A plain-English SMART health report for SATA SSDs, NVMe SSDs, hard drives and USB drives. For each drive it shows the key SMART readings, lists findings by severity, and ends with a verdict. A summary table of all drives comes last.
