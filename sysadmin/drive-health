@@ -6,15 +6,23 @@
 #
 # Name drives by their device name: sda, sdb, nvme0, nvme1n1 (/dev/sda or a full
 # /dev/disk/by-id path also works). With no drives given, every drive is checked.
+# Device names (sdX) can change between boots; the by-id path never does.
 # USB drives are read with "-d sat" (SMART pass-through over USB) and are
 # treated as the BACKUP drive. Any problem with the backup drive means "replace it now".
 #
 # Options:
-#   --test short|long   Run a SMART self-test on each drive first and wait for it to finish.
-#                       short: about 1–2 minutes.  long: SSDs 10–30 min, a 2 TB USB HDD can take 4+ hours.
-#   --read-test         Read the whole drive end to end (read-only, safe). Reports speed and read errors.
-#                       Catches unreadable areas that SMART hasn't noticed yet, and the 840 EVO
-#                       slowdown when reading old data.
+#   --test short|long   Run a SMART self-test on each drive first, ONE DRIVE AT A TIME,
+#                       waiting for each to finish before starting the next.
+#                       short: about 1-2 minutes per drive.  long: SSDs 10-30 min each.
+#                       USB drives are skipped unless --usb-selftest is also given.
+#                       If a drive stops answering during its test, no further tests are
+#                       started and that drive is left alone for the rest of the run.
+#   --usb-selftest      Also self-test USB drives. Some USB bridges hang while a self-test
+#                       runs, which can freeze anything using the drive. A long test on a
+#                       2 TB USB hard drive can take 4+ hours.
+#   --read-test         Read the whole drive end to end (read-only, safe, low I/O priority).
+#                       Reports speed and read errors. Catches unreadable areas that SMART
+#                       hasn't noticed yet, and the 840 EVO slowdown when reading old data.
 #   --no-history        Don't save or compare against earlier runs.
 #   --no-color          Plain output, for saving to a file.
 #   -h, --help          Show this help.
@@ -22,12 +30,20 @@
 # Each run saves the raw SMART data to /var/lib/drive-health/<serial>/. The next run
 # compares against it and flags any error counter that has grown. A growing count is a
 # stronger warning sign than a stable non-zero one.
+#
+# Progress (which drive is being tested or read) is written to the system journal and
+# flushed to disk immediately, so if the machine freezes, the last entry shows which
+# drive was busy:  journalctl -b -1 -t drive-health
+#
+# Environment: DRIVE_HEALTH_SMART_TIMEOUT=<seconds> (default 60) limits how long any
+# single smartctl call may take before the drive is treated as not responding.
 
 set -u
 
-# ── Settings ─────────────────────────────────────────────────────────────────
+# --- Settings ----------------------------------------------------------------
 STATE_DIR="${DRIVE_HEALTH_STATE_DIR:-/var/lib/drive-health}"
 SMARTCTL="${SMARTCTL:-smartctl}"
+SMART_TIMEOUT="${DRIVE_HEALTH_SMART_TIMEOUT:-60}"
 
 # Rated endurance (TB written). Add your own models here. Drives not listed are judged
 # on their own wear indicator (Samsung Wear_Leveling_Count, NVMe "Percentage Used").
@@ -41,15 +57,16 @@ declare -A RATED_TBW=(
   ["Force MP600"]=850
 )
 
-# ── Arguments ────────────────────────────────────────────────────────────────
+# --- Arguments ---------------------------------------------------------------
 ORIG_ARGS=("$@")
-TEST_TYPE=""; READ_TEST=0; HISTORY=1; COLOR=1; DRIVES=()
+TEST_TYPE=""; USB_SELFTEST=0; READ_TEST=0; HISTORY=1; COLOR=1; DRIVES=()
 while (($#)); do
   case $1 in
     --test) TEST_TYPE=${2:-}; shift
             [[ $TEST_TYPE == short || $TEST_TYPE == long ]] || { echo "--test needs 'short' or 'long'" >&2; exit 2; } ;;
     --test=*) TEST_TYPE=${1#*=}
             [[ $TEST_TYPE == short || $TEST_TYPE == long ]] || { echo "--test needs 'short' or 'long'" >&2; exit 2; } ;;
+    --usb-selftest) USB_SELFTEST=1 ;;
     --read-test) READ_TEST=1 ;;
     --no-history) HISTORY=0 ;;
     --no-color) COLOR=0 ;;
@@ -64,8 +81,8 @@ if [[ $EUID -ne 0 && -z ${DRIVE_HEALTH_NOROOT:-} ]]; then
   exec sudo -- "$0" "${ORIG_ARGS[@]}"
 fi
 
-for cmd in "$SMARTCTL" jq awk; do
-  command -v "$cmd" >/dev/null || { echo "Missing required command: $cmd (sudo apt install smartmontools jq)" >&2; exit 1; }
+for cmd in "$SMARTCTL" jq awk timeout; do
+  command -v "$cmd" >/dev/null || { echo "Missing required command: $cmd (sudo apt install smartmontools jq coreutils)" >&2; exit 1; }
 done
 
 [[ -t 1 ]] || COLOR=0
@@ -74,8 +91,9 @@ if ((COLOR)); then
 else
   R=; G=; Y=; B=; D=; C=; N=
 fi
+RULE="=============================================================================="
 
-# ── Drive discovery ──────────────────────────────────────────────────────────
+# --- Drive discovery ---------------------------------------------------------
 # Every whole disk under /dev/disk/by-id, one entry per physical drive.
 ALL_IDS=()
 declare -A seen=()
@@ -121,7 +139,7 @@ else
 fi
 ((${#DRIVES[@]})) || { echo "No drives found." >&2; exit 1; }
 
-# ── Helpers ──────────────────────────────────────────────────────────────────
+# --- Helpers -----------------------------------------------------------------
 JSON=""
 jqr()       { jq -r "$1" <<<"$JSON" 2>/dev/null; }
 attr_raw()  { jq -r --argjson id "$1" '[.ata_smart_attributes.table[]? | select(.id==$id) | .raw.value][0] // empty' <<<"$JSON"; }
@@ -129,6 +147,19 @@ attr_norm() { jq -r --argjson id "$1" '[.ata_smart_attributes.table[]? | select(
 attr_rawstr() { jq -r --argjson id "$1" '[.ata_smart_attributes.table[]? | select(.id==$id) | .raw.string][0] // empty' <<<"$JSON"; }
 human_bytes() { awk -v b="$1" 'BEGIN{ split("B KB MB GB TB PB",u," "); i=1; while (b>=1000 && i<6){b/=1000;i++}; printf (i>3?"%.2f %s":"%.0f %s"), b, u[i] }'; }
 hours_str()   { awk -v h="$1" 'BEGIN{ printf "%d h (%.1f years powered on)", h, h/8766 }'; }
+devname()     { local r; r=$(readlink -f "$1"); echo "${r##*/}"; }   # by-id path -> sda / nvme0n1
+
+# smartctl with a time limit, so a drive or USB bridge that stops answering can't stall
+# the script forever. Exit code 124 (or 137 if it had to be killed) means "no response".
+sc() { timeout -k 5 "$SMART_TIMEOUT" "$SMARTCTL" "$@"; }
+timed_out() { (($1 == 124 || $1 == 137)); }
+
+# Record progress in the system journal and flush it to disk right away, so a freeze
+# or hard reset can't lose it. Read back with: journalctl -b -1 -t drive-health
+note() {
+  logger -t drive-health -- "$*" 2>/dev/null
+  journalctl --sync 2>/dev/null
+}
 
 is_usb() {  # true if the drive is connected over USB
   [[ ${1##*/} == usb-* ]] && return 0
@@ -162,49 +193,88 @@ zero_counter() {
   else row "$label" "$val" OK; fi
 }
 
-# ── Self-tests ───────────────────────────────────────────────────────────────
-selftest_remaining() {  # prints remaining % if a test is running, nothing otherwise
-  local j; j=$($SMARTCTL -j -c -l selftest $(smart_opts "$1") "$1" 2>/dev/null)
+# --- Self-tests --------------------------------------------------------------
+SELFTEST_ABORTED=""   # kernel name of a drive that stopped responding during its self-test
+
+# Prints the remaining % if a test is running, nothing if it has finished.
+# Returns 1 if the drive didn't answer the status query at all.
+selftest_remaining() {
+  local j rc
+  j=$(sc -j -c -l selftest $(smart_opts "$1") "$1" 2>/dev/null); rc=$?
+  if timed_out "$rc" || [[ -z $j ]]; then return 1; fi
   jq -r '
     if (.nvme_self_test_log.current_self_test_operation.value // 0) != 0 then
       (100 - (.nvme_self_test_log.current_self_test_completion_percent // 0)) | tostring
     elif ((.ata_smart_data.self_test.status.value // 0) / 16 | floor) == 15 then
       (.ata_smart_data.self_test.status.remaining_percent // 0) | tostring
     else empty end' <<<"$j" 2>/dev/null
+  return 0
+}
+
+# Wait for one drive's self-test to finish. $1 = by-id path, $2 = kernel name.
+# Returns 1 if the drive stopped answering (3 status queries in a row got no reply).
+wait_for_selftest() {
+  local d=$1 dn=$2 rem misses=0 waited=0 max
+  if [[ $TEST_TYPE == short ]]; then max=$((15 * 60)); else max=$((24 * 3600)); fi
+  sleep 5
+  while :; do
+    if rem=$(selftest_remaining "$d"); then
+      misses=0
+      [[ -z $rem ]] && break
+      [[ -t 1 ]] && printf '\r\e[K  %s: %s%% remaining' "$dn" "$rem"
+    else
+      misses=$((misses + 1))
+      if ((misses >= 3)); then [[ -t 1 ]] && printf '\r\e[K'; return 1; fi
+    fi
+    if ((waited >= max)); then
+      [[ -t 1 ]] && printf '\r\e[K'
+      echo "  ${Y}$dn: test still running after $((max / 60)) min, moving on${N}"
+      note "self-test on $dn still running after $((max / 60)) min, moving on"
+      return 0
+    fi
+    sleep 15; waited=$((waited + 15))
+  done
+  [[ -t 1 ]] && printf '\r\e[K'
+  return 0
 }
 
 run_selftests() {
-  echo "${B}Starting ${TEST_TYPE} SMART self-test on ${#DRIVES[@]} drive(s)...${N}"
-  local d started=()
+  local d dn todo=() skipped=()
   for d in "${DRIVES[@]}"; do
-    if $SMARTCTL -t "$TEST_TYPE" $(smart_opts "$d") "$d" >/dev/null 2>&1; then
-      started+=("$d"); echo "  started: ${d##*/}"
+    if is_usb "$d" && ((! USB_SELFTEST)); then skipped+=("$d"); else todo+=("$d"); fi
+  done
+  for d in "${skipped[@]}"; do
+    echo "  ${D}Skipping self-test on $(devname "$d"): USB drive (some USB bridges hang during self-tests; add --usb-selftest to force it)${N}"
+  done
+  ((${#todo[@]})) || { echo; return; }
+
+  echo "${B}Running ${TEST_TYPE} SMART self-tests one drive at a time (${#todo[@]} drive(s))...${N}"
+  echo "${D}Ctrl-C quits the script. A test that has already started keeps running inside the drive.${N}"
+  for d in "${todo[@]}"; do
+    dn=$(devname "$d")
+    note "starting $TEST_TYPE self-test on $dn ($d)"
+    if ! sc -t "$TEST_TYPE" $(smart_opts "$d") "$d" >/dev/null 2>&1; then
+      echo "  ${Y}$dn: could not start a self-test (not supported, blocked by a USB bridge, or no response)${N}"
+      note "could not start self-test on $dn"
+      continue
+    fi
+    echo "  $dn: started"
+    if wait_for_selftest "$d" "$dn"; then
+      echo "  $dn: finished"
+      note "self-test finished on $dn"
     else
-      echo "  ${Y}could not start on ${d##*/} (not supported, or blocked by the USB bridge)${N}"
+      echo "  ${R}${B}$dn stopped answering during its self-test.${N} No further tests will be started."
+      echo "  ${R}Check the kernel log: sudo dmesg -T | tail -50${N}"
+      note "ABORT: $dn stopped responding during its self-test"
+      SELFTEST_ABORTED=$dn
+      break
     fi
   done
-  ((${#started[@]})) || return
-  echo "Waiting for tests to finish (Ctrl-C stops waiting. Tests keep running on the drives)..."
-  sleep 5
-  # One status line, updated in place and cut to the terminal width so it never wraps.
-  # Drives are shown by short kernel name (sda, nvme0n1), only while their test is running.
-  local cols; cols=$(tput cols 2>/dev/null || echo 80); ((cols > 20)) || cols=80
-  while :; do
-    local busy=0 status="  Remaining:"
-    for d in "${started[@]}"; do
-      local rem dn; rem=$(selftest_remaining "$d")
-      dn=$(readlink -f "$d"); dn=${dn##*/}
-      if [[ -n $rem ]]; then busy=1; status+=" $dn ${rem}%"; fi
-    done
-    ((busy)) || break
-    [[ -t 1 ]] && printf '\r\e[K%s' "${status:0:cols-1}"
-    sleep 15
-  done
-  [[ -t 1 ]] && printf '\r\e[K'
-  printf '%s\n\n' "All self-tests finished."
+  echo "All self-tests finished."
+  echo
 }
 
-# ── Kernel log ───────────────────────────────────────────────────────────────
+# --- Kernel log --------------------------------------------------------------
 kernel_log_check() {  # $1 = kernel device name (sda, nvme0n1)
   local dev=$1 log pat_err pat_link ata=""
   log=$( (journalctl -k -b -o cat --no-pager 2>/dev/null || dmesg 2>/dev/null) )
@@ -241,15 +311,18 @@ kernel_log_check() {  # $1 = kernel device name (sda, nvme0n1)
   fi
 }
 
-# ── Full-surface read test ───────────────────────────────────────────────────
+# --- Full-surface read test --------------------------------------------------
 read_test() {  # $1 = /dev/sdX, $2 = kind
   local dev=$1 kind=$2 size start end rc secs mbps
   size=$(blockdev --getsize64 "$dev")
-  echo "  ${D}Reading all $(human_bytes "$size") of $dev (read-only)...${N}"
+  echo "  ${D}Reading all $(human_bytes "$size") of $dev (read-only, idle I/O priority)...${N}"
+  note "starting full read test on ${dev##*/}"
   start=$(date +%s.%N)
-  dd if="$dev" of=/dev/null bs=4M iflag=direct status=progress 2>&1 | tr '\r' '\n' | grep -E 'error|bytes' | tail -1 >&2
+  # ionice -c3: only use the disk when nothing else wants it, so the desktop stays responsive.
+  ionice -c3 dd if="$dev" of=/dev/null bs=4M iflag=direct status=progress 2>&1 | tr '\r' '\n' | grep -E 'error|bytes' | tail -1 >&2
   rc=${PIPESTATUS[0]}
   end=$(date +%s.%N)
+  note "full read test on ${dev##*/} finished (exit $rc)"
   secs=$(awk -v a="$start" -v b="$end" 'BEGIN{print b-a}')
   mbps=$(awk -v s="$size" -v t="$secs" 'BEGIN{printf "%.0f", s/t/1e6}')
   if ((rc != 0)); then
@@ -258,7 +331,7 @@ read_test() {  # $1 = /dev/sdX, $2 = kind
   else
     local sev=OK
     if [[ $kind == "SATA SSD" ]] && ((mbps < 150)); then sev=WARN
-      add WARN "The full read averaged only $mbps MB/s. A healthy SATA SSD reads at 400–550 MB/s. Slow reads of old data are a known 840 EVO problem: the cells have lost charge and need heavy error correction."
+      add WARN "The full read averaged only $mbps MB/s. A healthy SATA SSD reads at 400-550 MB/s. Slow reads of old data are a known 840 EVO problem: the cells have lost charge and need heavy error correction."
     elif [[ $kind == "HDD" ]] && ((mbps < 50)); then sev=WARN
       add WARN "The full read averaged only $mbps MB/s, which is slow for a hard drive. Check for weak sectors or a USB 2.0 port."
     fi
@@ -266,7 +339,7 @@ read_test() {  # $1 = /dev/sdX, $2 = kind
   fi
 }
 
-# ── History comparison ───────────────────────────────────────────────────────
+# --- History comparison ------------------------------------------------------
 compare_history() {  # $1 = serial
   local dir="$STATE_DIR/$1" prev
   prev=$(ls -1 "$dir"/*.json 2>/dev/null | tail -1)
@@ -317,18 +390,18 @@ compare_history() {  # $1 = serial
   mkdir -p "$dir" && printf '%s\n' "$JSON" >"$dir/$(date +%Y-%m-%d_%H%M%S).json"
 }
 
-# ── Per-drive check ──────────────────────────────────────────────────────────
+# --- Per-drive check ---------------------------------------------------------
 SUMMARY=()
 
 check_drive() {
   local path=$1 name=${1##*/} dev rc role=internal
-  dev=$(readlink -f "$path"); dev=${dev##*/}
+  dev=$(devname "$path")
   is_usb "$path" && role=backup
   FINDINGS=()
 
-  JSON=$($SMARTCTL -j -a $(smart_opts "$path") "$path" 2>/dev/null); rc=$?
-  if [[ $role == backup && -z $(jqr '.model_name // empty') ]]; then
-    JSON=$($SMARTCTL -j -a "$path" 2>/dev/null); rc=$?     # some bridges want auto-detect
+  JSON=$(sc -j -a $(smart_opts "$path") "$path" 2>/dev/null); rc=$?
+  if ! timed_out "$rc" && [[ $role == backup && -z $(jqr '.model_name // empty') ]]; then
+    JSON=$(sc -j -a "$path" 2>/dev/null); rc=$?     # some bridges want auto-detect
   fi
 
   local model serial fw proto rot kind cap poh cycles temp
@@ -338,6 +411,8 @@ check_drive() {
   proto=$(jqr '.device.protocol // ""')
   rot=$(jqr '.rotation_rate // empty')
   cap=$(jqr '.user_capacity.bytes // .nvme_total_capacity // 0')
+  [[ -z $model ]] && model="unknown model"
+  [[ -z $serial ]] && serial="unknown"
 
   if [[ $proto == NVMe ]]; then kind="NVMe SSD"
   elif [[ $rot == 0 ]] || [[ -n $(attr_raw 177)$(attr_raw 233)$(attr_raw 231) && -z $rot ]]; then kind="SATA SSD"
@@ -345,12 +420,20 @@ check_drive() {
   else kind="unknown"; fi
 
   echo
-  echo "${B}══════════════════════════════════════════════════════════════════════════════${N}"
+  echo "${B}${RULE}${N}"
   printf " ${B}%s${N}  %s  ${D}(serial %s)${N}\n" "$dev" "$model" "$serial"
-  printf " %s · firmware %s · %s · %s\n" "$kind" "$fw" "$(human_bytes "$cap")" \
+  printf " %s | firmware %s | %s | %s\n" "$kind" "$fw" "$(human_bytes "${cap:-0}")" \
          "$([[ $role == backup ]] && echo "${C}role: BACKUP drive (strict rules)${N}" || echo "role: internal")"
   printf " ${D}%s${N}\n" "$path"
-  echo "${B}──────────────────────────────────────────────────────────────────────────────${N}"
+  echo "${B}${RULE}${N}"
+
+  if timed_out "$rc"; then
+    row "SMART data" "no response" UNKN
+    add UNKN "smartctl got no answer from this drive within ${SMART_TIMEOUT} s. The drive or its USB bridge may have hung. Check 'sudo dmesg -T | tail -50' before running anything else against it."
+    note "no SMART response from $dev within ${SMART_TIMEOUT}s"
+    kernel_log_check "$dev"
+    finish_drive "$dev" "$model" "$role"; return
+  fi
 
   if (( rc & 2 )) || [[ $model == "unknown model" ]]; then
     row "SMART data" "could not be read" UNKN
@@ -395,14 +478,14 @@ check_drive() {
   if [[ -n $temp ]]; then
     local tlim=70; [[ $kind == HDD ]] && tlim=55; [[ $kind == "NVMe SSD" ]] && tlim=75
     if ((temp >= tlim)); then row "Temperature" "${temp} C" WARN
-      add WARN "Running hot (${temp} °C, comfortable limit ~${tlim} °C). Improve airflow, or for NVMe add a heatsink."
+      add WARN "Running hot (${temp} C, comfortable limit ~${tlim} C). Improve airflow, or for NVMe add a heatsink."
     else row "Temperature" "${temp} C" OK; fi
   fi
 
   local written="" rated=${RATED_TBW[$model]:-}
 
   case $kind in
-  # ── SATA SSD ──────────────────────────────────────────────
+  # --- SATA SSD ---
   "SATA SSD")
     zero_counter "Reallocated sectors (5)"        "$(attr_raw 5)"   WARN "Flash blocks have failed and been replaced from spares. A few are tolerable if the count stays stable. A rising count is the classic sign of a dying SSD."
     local r5; r5=$(attr_raw 5)
@@ -417,7 +500,7 @@ check_drive() {
       row "Wear levelling / life left" "${wl}% left (raw $wraw)" $wsev
       [[ $wsev == FAIL ]] && add FAIL "Only ${wl}% of the flash endurance is left. The drive is nearly worn out."
       [[ $wsev == WARN ]] && add WARN "Only ${wl}% of the flash endurance is left. Plan to replace it."
-      [[ $life_id == 177 ]] && add INFO "Wear_Leveling_Count raw $wraw = average program/erase cycles per block (840 EVO TLC is good for roughly 1,000–3,000; 850 EVO V-NAND for roughly 2,000+)."
+      [[ $life_id == 177 ]] && add INFO "Wear_Leveling_Count raw $wraw = average program/erase cycles per block (840 EVO TLC is good for roughly 1,000-3,000; 850 EVO V-NAND for roughly 2,000+)."
     fi
 
     zero_counter "Uncorrectable errors (187)"     "$(attr_raw 187)" FAIL "The drive returned data it could not correct. Data has been lost or corrupted at least once."
@@ -443,7 +526,7 @@ check_drive() {
     fi
     ;;
 
-  # ── Hard drive (e.g. the USB backup drive) ────────────────
+  # --- Hard drive (e.g. the USB backup drive) ---
   "HDD")
     zero_counter "Reallocated sectors (5)"        "$(attr_raw 5)"   WARN "The disk surface has bad spots that have been remapped."
     zero_counter "Pending sectors (197)"          "$(attr_raw 197)" FAIL "Sectors that can't currently be read. Data there may be lost."
@@ -470,12 +553,12 @@ check_drive() {
     gs=$(attr_raw 191); [[ -n $gs ]] && { row "Shock events (191 G-sense)" "$gs" INFO
       ((gs > 100)) && add INFO "The drive has recorded $gs shock events. Portable drives get knocked around, so handle it gently."; }
     lc=$(attr_raw 193); [[ -n $lc ]] && { row "Head load cycles (193)" "$lc" INFO
-      ((lc > 300000)) && add WARN "$lc head load cycles. Many laptop/portable drives are rated for 300,000–600,000."; }
+      ((lc > 300000)) && add WARN "$lc head load cycles. Many laptop/portable drives are rated for 300,000-600,000."; }
     local lbas; lbas=$(attr_raw 241)
     [[ -n $lbas ]] && written=$(awk -v l="$lbas" 'BEGIN{printf "%.0f", l*512}')
     ;;
 
-  # ── NVMe ──────────────────────────────────────────────────
+  # --- NVMe ---
   "NVMe SSD")
     local cw spare sthr used media errs unsafe dw
     cw=$(jqr '.nvme_smart_health_information_log.critical_warning // 0')
@@ -554,9 +637,9 @@ check_drive() {
       local age=""; [[ -n $poh && -n $st_hours ]] && age=" ($(( (poh - st_hours) / 24 ))d use ago)"
       row "Last self-test" "${st_type%% *} test passed${age}" OK
     fi
-    ((older_fail > 0)) && add WARN "$older_fail older self-test(s) in the log failed."
+    ((${older_fail:-0} > 0)) && add WARN "$older_fail older self-test(s) in the log failed."
     local elog; elog=$(jqr '.ata_smart_error_log.summary.count // 0')
-    if ((elog > 0)); then row "Drive error log" "$elog errors logged" WARN
+    if ((${elog:-0} > 0)); then row "Drive error log" "$elog errors logged" WARN
       add WARN "The drive's internal error log has $elog entries. Run 'smartctl -l error' to see when they happened."
     else row "Drive error log" "empty" OK; fi
   fi
@@ -578,11 +661,11 @@ finish_drive() {
         [[ ${f%%|*} == "$sev" ]] || continue
         text=${f#*|}
         case $sev in
-          FAIL) echo "   ${R}✖${N} $text"; worst=FAIL ;;
+          FAIL) echo "   ${R}x${N} $text"; worst=FAIL ;;
           UNKN) echo "   ${Y}?${N} $text"; unknown=1 ;;
           WARN) echo "   ${Y}!${N} $text"; [[ $worst == OK ]] && worst=WARN ;;
           LINK) echo "   ${Y}~${N} $text"; link=1 ;;
-          INFO) echo "   ${D}·${N} $text" ;;
+          INFO) echo "   ${D}-${N} $text" ;;
         esac
       done
     done
@@ -612,14 +695,27 @@ finish_drive() {
   SUMMARY+=("$worst|$dev|$model|$role")
 }
 
-# ── Main ─────────────────────────────────────────────────────────────────────
+# --- Main --------------------------------------------------------------------
 echo "${B}Drive health report: $(date '+%Y-%m-%d %H:%M')${N}  (${#DRIVES[@]} drive(s))"
+note "run started: $* (${#DRIVES[@]} drive(s))"
 [[ -n $TEST_TYPE ]] && run_selftests
 
-for d in "${DRIVES[@]}"; do check_drive "$d"; done
+for d in "${DRIVES[@]}"; do
+  if [[ -n $SELFTEST_ABORTED && $(devname "$d") == "$SELFTEST_ABORTED" ]]; then
+    echo
+    echo "${R}${B}${RULE}${N}"
+    echo " ${R}${B}$SELFTEST_ABORTED${N}: skipped. It stopped responding during its self-test, so it is"
+    echo " being left alone. Check 'sudo dmesg -T | tail -50' and the drive's cable/port."
+    echo "${R}${B}${RULE}${N}"
+    SUMMARY+=("UNKN|$SELFTEST_ABORTED|(stopped responding)|internal")
+    continue
+  fi
+  check_drive "$d"
+done
+note "run finished"
 
 echo
-echo "${B}══════════════════════════════════ SUMMARY ═══════════════════════════════════${N}"
+echo "${B}=================================== SUMMARY ==================================${N}"
 printf "  %-10s %-36s %-10s %s\n" "Device" "Model" "Role" "Result"
 for s in "${SUMMARY[@]}"; do
   IFS='|' read -r sev dev model role <<<"$s"
@@ -632,5 +728,5 @@ for s in "${SUMMARY[@]}"; do
   printf "  %-10s %-36s %-10s %s\n" "$dev" "${model:0:36}" "$role" "$res"
 done
 echo
-echo "${D}Legend: [ OK ] fine · [ INFO ] for reference · [ WARN ] watch it · [ FAIL ] act now · [  ??  ] unknown${N}"
+echo "${D}Legend: [ OK ] fine | [ INFO ] for reference | [ WARN ] watch it | [ FAIL ] act now | [  ??  ] unknown${N}"
 [[ -z $TEST_TYPE ]] && echo "${D}Tip: add --test short (or long) to run drive self-tests, and --read-test to read every sector.${N}"
