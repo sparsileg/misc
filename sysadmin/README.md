@@ -61,7 +61,7 @@ sync-media -n               # dry run only
 - Logs go to `~/.local/state/sync-media/`.
 - Linked onto the PATH with `ln -s ~/github/misc/sysadmin/sync-media ~/.local/bin/`.
 
-## drive-health.sh
+## drive-health
 
 A plain-English SMART health report for SATA SSDs, NVMe SSDs, hard drives and USB drives. For each drive it shows the key SMART readings, lists findings by severity, and ends with a verdict. A summary table of all drives comes last.
 
@@ -82,10 +82,10 @@ Run it as root. If you run it without sudo, it re-launches itself with sudo.
 ### Usage
 
 ```bash
-sudo ./drive-health.sh                  # check every drive
-sudo ./drive-health.sh sda nvme0        # check only these drives
-sudo ./drive-health.sh --test short     # run SMART self-tests first, then report
-sudo ./drive-health.sh --read-test sdb  # also read the whole drive end to end
+sudo ./drive-health                  # check every drive
+sudo ./drive-health sda nvme0        # check only these drives
+sudo ./drive-health --test short     # run SMART self-tests first, then report
+sudo ./drive-health --read-test sdb  # also read the whole drive end to end
 ```
 
 Drives can be named as `sda`, `nvme0`, `nvme1n1`, `/dev/sda`, or a full `/dev/disk/by-id/...` path. Give the whole drive, not a partition (`sda`, not `sda1`). If none are given, every drive in `/dev/disk/by-id` is checked.
@@ -101,7 +101,7 @@ Drives can be named as `sda`, `nvme0`, `nvme1n1`, `/dev/sda`, or a full `/dev/di
 To keep a copy of a report:
 
 ```bash
-sudo ./drive-health.sh --no-color | tee ~/drive-health-$(date +%F).txt
+sudo ./drive-health --no-color | tee ~/drive-health-$(date +%F).txt
 ```
 
 ### History: spotting drives that are getting worse

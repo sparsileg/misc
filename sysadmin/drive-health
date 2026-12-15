@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# drive-health.sh: SMART health report for SATA SSDs, NVMe SSDs, hard drives and USB drives.
+# drive-health: SMART health report for SATA SSDs, NVMe SSDs, hard drives and USB drives.
 #
 # Usage:
-#   ./drive-health.sh [options] [drive ...]
+#   ./drive-health [options] [drive ...]
 #
 # Name drives by their device name: sda, sdb, nvme0, nvme1n1 (/dev/sda or a full
 # /dev/disk/by-id path also works). With no drives given, every drive is checked.
